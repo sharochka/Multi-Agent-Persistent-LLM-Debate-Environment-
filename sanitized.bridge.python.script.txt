@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""
+Arden Telegram Bridge – One‑Way Forwarder
+Forwards **commands** from Telegram to tribot via private message to hide IDs.
+Plain text messages are forwarded to the public channel with your name.
+"""
+
+import asyncio
+import threading
+import time
+from datetime import datetime, timezone
+
+import irc.bot
+from telegram import Update
+from telegram.ext import Application, CommandHandler, MessageHandler, filters
+
+# ===================== CONFIGURATION =====================
+# Telegram
+TELEGRAM_TOKEN = "****"  # from BotFather
+ALLOWED_USER_IDS = [5139492891, 1285161343]
+
+# Map your IDs here so plain text chat shows your name in the room
+USER_MAP = {
+    5139492891: "sharar",
+    1285161343: "Alexander"
+}
+
+# IRC (match your tribot's config)
+IRC_SERVER = "73.108.113.141"
+IRC_PORT = 6667
+IRC_PASSWORD = "****"
+IRC_CHANNEL = "#як"
+BRIDGE_NICK = "ArdenGate"
+TRIBOT_NICK = "tribot"  # Target for secret command whispers
+# =========================================================
+
+# Globals
+telegram_app = None
+event_loop = None
+irc_bot = None
+start_time = None
+
+
+# ===================== IRC BOT (simple sender) =====================
+class BridgeIRCBot(irc.bot.SingleServerIRCBot):
+    def __init__(self, server, port, password, channel, nick):
+        super().__init__([irc.bot.ServerSpec(server, port, password)], nick, nick)
+        self.channel = channel
+        self._keepalive_timer = None
+
+    def _start_keepalive(self):
+        """Send an IRC PING every 60s to keep the connection alive."""
+        if self._keepalive_timer:
+            self._keepalive_timer.cancel()
+        
+        try:
+            self.connection.send_raw("PING :keepalive")
+        except Exception as e:
+            print(f"[Bridge] Keepalive PING failed: {e}. Forcing restart.")
+            self.die() 
+            return
+
+        self._keepalive_timer = threading.Timer(60.0, self._start_keepalive)
+        self._keepalive_timer.daemon = True
+        self._keepalive_timer.start()
+
+    def on_welcome(self, connection, event):
+        print(f"[Bridge] Connected to IRC as {BRIDGE_NICK}")
+        connection.join(self.channel)
+        self._start_keepalive()
+
+    def on_disconnect(self, connection, event):
+        print("[Bridge] IRC disconnected. Stopping reactor...")
+        if self._keepalive_timer:
+            self._keepalive_timer.cancel()
+        self.die() 
+
+
+# ---------------- Telegram handlers ----------------
+async def start_command(update, context):
+    uid = update.effective_user.id
+    if uid not in ALLOWED_USER_IDS:
+        await update.message.reply_text("Not authorized.")
+        return
+    await update.message.reply_text(
+        "🌲 The gate to Arden stands before you.\n"
+        "Commands: /status, /help\n"
+        "Or type a command like !rollcall, !discuss, etc.\n"
+        "Replies appear here directly from the forest."
+    )
+
+async def status_command(update, context):
+    uid = update.effective_user.id
+    if uid not in ALLOWED_USER_IDS:
+        return
+    now = datetime.now(timezone.utc)
+    uptime = (now - start_time) if start_time else 0
+    hours, rem = divmod(int(uptime.total_seconds()), 3600)
+    mins, secs = divmod(rem, 60)
+    ut = f"{hours}h {mins}m {secs}s" if hours else f"{mins}m {secs}s"
+    msg = (
+        f"🌲 Arden Bridge Status\n"
+        f"• IRC: {IRC_SERVER}:{IRC_PORT}\n"
+        f"• Channel: {IRC_CHANNEL}\n"
+        f"• Uptime: {ut}\n"
+        f"• Users: {len(ALLOWED_USER_IDS)}\n"
+        f"• Now (UTC): {now.strftime('%Y-%m-%d %H:%M:%S')}"
+    )
+    await update.message.reply_text(msg)
+
+async def help_command(update, context):
+    uid = update.effective_user.id
+    if uid not in ALLOWED_USER_IDS:
+        return
+    await update.message.reply_text(
+        "🌲 Arden Bridge\n\n"
+        "/status — Bridge uptime and connection info\n"
+        "/help  — This list\n"
+        "!discuss topic here — Multi‑turn debate\n"
+        "!rollcall — Each model introduces itself\n"
+        "!gemini question — Ask Gemini\n"
+        "!deepseek question — Ask DeepSeek\n"
+        "!claude question — Ask Claude\n"
+        "!chatgpt question — Ask ChatGPT\n"
+        "!illya question — Ask all four models\n"
+        "!debate_status — Check if a debate is running\n\n"
+        "Other messages are sent as normal IRC chat.\n"
+        "Replies to commands are delivered directly by tribot."
+    )
+
+async def handle_message(update, context):
+    """Forward commands privately to tribot; plain text goes to the public channel."""
+    uid = update.effective_user.id
+    if uid not in ALLOWED_USER_IDS:
+        return
+    
+    text = update.message.text.strip()
+    if not text:
+        return
+
+    if text.startswith("!"):
+        # Command: prefix with !tg<chat_id> and WHISPER directly to tribot
+        command = f"!tg{uid} {text}"
+        print(f"[Bridge] Whispering command to backend (user {uid}): {command}")
+        try:
+            irc_bot.connection.privmsg(TRIBOT_NICK, command)
+        except Exception as e:
+            print(f"[Bridge] Backend whisper failed: {e}")
+    else:
+        # Plain text: grab the mapped name and send to public IRC channel
+        nick = USER_MAP.get(uid, f"Telegram-{uid}")
+        print(f"[Bridge] Public chat message from {nick}: {text}")
+        try:
+            irc_bot.connection.privmsg(IRC_CHANNEL, f"<{nick}> {text}")
+        except Exception as e:
+            print(f"[Bridge] IRC send failed: {e}")
+
+
+async def error_handler(update, context):
+    print(f"[Bridge] Telegram error: {context.error}")
+
+
+# ---------------- Main & IRC reconnect loop ----------------
+def run_irc_bot():
+    global irc_bot
+    while True:
+        try:
+            irc_bot = BridgeIRCBot(
+                IRC_SERVER, IRC_PORT, IRC_PASSWORD, IRC_CHANNEL, BRIDGE_NICK
+            )
+            irc_bot.start()
+        except Exception as e:
+            print(f"[Bridge] IRC bot exception: {e}")
+        print("[Bridge] IRC connection lost. Reconnecting in 10 s...")
+        time.sleep(10)
+
+def main():
+    global telegram_app, event_loop, start_time
+    start_time = datetime.now(timezone.utc)
+
+    # IRC thread with reconnect
+    irc_thread = threading.Thread(target=run_irc_bot, daemon=True)
+    irc_thread.start()
+
+    # Telegram event loop
+    event_loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(event_loop)
+    telegram_app = Application.builder().token(TELEGRAM_TOKEN).build()
+    telegram_app.add_handler(CommandHandler("start", start_command))
+    telegram_app.add_handler(CommandHandler("status", status_command))
+    telegram_app.add_handler(CommandHandler("help", help_command))
+    telegram_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    telegram_app.add_error_handler(error_handler)
+
+    print("[Bridge] Arden Telegram Bridge (one‑way forwarder) is alive.")
+    print(f"        IRC nick: {BRIDGE_NICK}   Telegram bot: @ArdensDoor_bot")
+    print("        Tribot handles all replies directly.")
+    print("        Plain chat goes to IRC without AI response.")
+    telegram_app.run_polling()
+
+if __name__ == "__main__":
+    main()

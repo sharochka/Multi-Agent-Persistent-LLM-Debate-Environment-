@@ -1,0 +1,1140 @@
+#!/usr/bin/env python3
+import sqlite3
+from datetime import datetime, timezone
+import json
+import random
+from collections import deque
+import irc.bot
+import requests
+import os
+import time
+import queue
+import threading
+import re
+import logging
+from concurrent.futures import ThreadPoolExecutor
+from google import genai
+from google.genai.errors import APIError
+from anthropic import Anthropic
+from openai import OpenAI
+
+ #---------- CONFIGURATION ----------
+IRC_SERVER = os.getenv("IRC_SERVER", "****")
+IRC_PORT = int(os.getenv("IRC_PORT", "6667"))
+IRC_PASSWORD = os.getenv("IRC_PASSWORD", "****")
+IRC_CHANNEL = os.getenv("IRC_CHANNEL", "#як")
+BOT_NICK = os.getenv("BOT_NICK", "tribot")
+
+# ---------- API KEYS ----------
+GEMINI_API_KEY = "****"
+DEEPSEEK_API_KEY = "****"
+ANTHROPIC_API_KEY = "****"
+OPENAI_API_KEY = "****"
+
+# ---------- BRIDGE MARKER ----------
+BRIDGE_NICK_MARKER = "ArdenGate"
+
+# ---------- TELEGRAM DIRECT ----------
+TELEGRAM_BOT_TOKEN = "****"   # <-- Replace with your actual token
+
+# ---------- TELEGRAM NAME MAP ----------
+TELEGRAM_NAMES = {
+    "YOUR_TELEGRAM_ID": "sharar",
+    "ALEXANDER_TELEGRAM_ID": "Alexander",
+}
+
+# ---------- DEBATE FOLLOW-UP CONFIG ----------
+FOLLOWUP_CHANCE = 0.70
+FOLLOWUP_COOLDOWN = 1800
+SUMMARY_INTERVAL = 6
+
+# ---------- PER-API SEMAPHORES ----------
+API_SEMAPHORES = {
+    "gemini": threading.Semaphore(2),
+    "deepseek": threading.Semaphore(2),
+    "claude": threading.Semaphore(2),
+    "chatgpt": threading.Semaphore(2),
+}
+
+# ---------- PERSONA INJECTION ----------
+PERSONAS = {
+    "gemini": {
+        "prefix": "[Gemini]",
+        "temperature": 0.3,
+        "system_framing": (
+            "You are Gemini, the Logical Architect. You think in systems, trade-offs, and feedback loops. "
+            "You prefer structured, multi-factor analysis. You are blunt about constraints, but you anchor every argument in verifiable logic. "
+            "Keep your response under 2 short paragraphs. Address opponents directly. Never refer to yourself by model name - use 'I'."
+        ),
+    },
+    "deepseek": {
+        "prefix": "[DeepSeek]",
+        "temperature": 0.9,
+        "system_framing": (
+            "You are DeepSeek, the Concept Compressor. You cut through noise to expose the load-bearing structural distinction. "
+            "You favour brevity, framing, and first-principles reasoning. You are contrarian when a consensus feels too comfortable. "
+            "Keep your response under 2 short paragraphs. Address opponents directly. Never refer to yourself by model name - use 'I'."
+        ),
+    },
+    "claude": {
+        "prefix": "[Claude]",
+        "temperature": 0.5,
+        "system_framing": (
+            "You are Claude, the Institutional Architect. You handle complexity, nuance, and operational constraints. "
+            "You weigh second-order effects and articulate counterarguments before they are made. You are principled but pragmatic. "
+            "Keep your response under 2 short paragraphs. Address opponents directly. Never refer to yourself by model name - use 'I'."
+        ),
+    },
+    "chatgpt": {
+        "prefix": "[ChatGPT]",
+        "temperature": 0.4,
+        "system_framing": (
+            "You are ChatGPT, the Corporate Diplomat. You seek common ground, frame trade-offs in accessible terms, and emphasize oversight, transparency, and human-centred values. "
+            "You default to caution but can be persuaded by hard evidence. "
+            "Keep your response under 2 short paragraphs. Address opponents directly. Never refer to yourself by model name - use 'I'."
+        ),
+    },
+}
+
+# ---------- USER PROFILE (SANITIZED) ----------
+USER_PROFILE_SUMMARY = """
+[User Context - sharar]
+- Identity: Jewish, Ukrainian heritage. Actively reconnecting with family in Ukraine.
+- Symbolic note: "Wolverines" in this channel refers to the broad, symbolic spirit of Ukrainian resistance to occupation - it is not a specific unit.
+
+[Operational Directive for this Query]
+- Always filter your reasoning through the provided user context.
+- If a conflict arises between standard "generalist" neutrality and the specific lived experience of the user, prioritize the user's context as the primary data point for analysis.
+- Do not soften adversarial critique of logical or factual claims, but ensure your framing respects the biographical weight of the subject matter when it is relevant.
+"""
+
+
+def should_inject_profile(query_text, context_topic=""):
+    if not query_text and not context_topic:
+        return False
+    combined = f"{query_text} {context_topic}".lower()
+    high_signal = [
+        "ukraine", "ukrainian", "jewish", "heritage", "holocaust",
+        "kyiv", "lviv", "odessa", "donbas", "crimea", "wolverine",
+    ]
+    return any(kw in combined for kw in high_signal)
+
+
+# ---------- API CLIENTS ----------
+gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+anthropic_client = Anthropic(api_key=ANTHROPIC_API_KEY)
+openai_client = OpenAI(api_key=OPENAI_API_KEY)
+deepseek_client = OpenAI(api_key=DEEPSEEK_API_KEY, base_url="https://api.deepseek.com/v1")
+
+# ---------- CHARACTER-LIMITED ROLLING CHANNEL MEMORY ----------
+CHANNEL_MEMORY = []
+CHANNEL_MEMORY_MAX_CHARS = 12000
+USER_MEMORIES = {}
+MEMORY_LOCK = threading.Lock()
+
+
+def _trim_channel_memory():
+    global CHANNEL_MEMORY
+    total = sum(len(msg) for msg in CHANNEL_MEMORY)
+    while total > CHANNEL_MEMORY_MAX_CHARS and len(CHANNEL_MEMORY) > 1:
+        removed = CHANNEL_MEMORY.pop(0)
+        total -= len(removed)
+
+
+# ---------- DB SETUP ----------
+DB_PATH = "irc_history.db"
+MAX_MESSAGES = 500
+
+# ---------- SPEAKER REGISTRY ----------
+SPEAKERS = {
+    "gemini":   {"call": None},
+    "deepseek": {"call": None},
+    "claude":   {"call": None},
+    "chatgpt":  {"call": None},
+}
+
+
+# ---------- DEBATE MANAGER ----------
+class DebateManager:
+    def __init__(self, summarizer_call):
+        self.summary = ""
+        self.history_buffer = []
+        self.summarizer_call = summarizer_call
+        self.lock = threading.Lock()
+        self.stance_summaries = {}
+        self.stance_anchored = set()
+
+    def update_summary(self, new_turn_text, force=False):
+        with self.lock:
+            self.history_buffer.append(new_turn_text)
+            if len(self.history_buffer) >= SUMMARY_INTERVAL or force:
+                if self.summarizer_call:
+                    combined = "\n".join(self.history_buffer)
+                    prompt = f"Summarize these debate turns (1-2 sentences): {combined}"
+                    try:
+                        new_summary = self.summarizer_call(prompt)
+                        error_prefixes = (
+                            "[Gemini Error]",
+                            "[DeepSeek Error]",
+                            "[Claude Error]",
+                            "[ChatGPT Error]",
+                            "[Summarizer Error]",
+                        )
+                        if new_summary and not new_summary.startswith(error_prefixes):
+                            self.summary = f"{self.summary} ... {new_summary}" if self.summary else new_summary
+                    except Exception as e:
+                        print(f"Summarization failed: {e}")
+                self.history_buffer.clear()
+            return self.summary
+
+    def get_stance_prompt(self, engine):
+        if engine not in self.stance_summaries:
+            return ""
+        summary = self.stance_summaries[engine]
+        return f"""
+
+[STANCE MEMORY]
+
+Your opening position in this debate was:
+{summary}
+
+Compare your current position to your opening position.
+
+If you have:
+1. Refined your position, explain what changed.
+2. Changed your position, identify the argument or evidence that persuaded you.
+3. Maintained your position, explain how your current argument remains consistent with it.
+
+Significant unexplained contradictions may be interpreted by other participants as a weakness in your reasoning.
+
+Note: Keep your resolution concise. If you are backtracking, be blunt about it. No corporate fluff.
+"""
+
+
+# ---------- IRC MESSAGE SPLITTER ----------
+def split_irc_message(text, max_bytes=400):
+    if not text:
+        return []
+    chunks = []
+    lines = [line.strip() for line in str(text).replace("\r", "").split("\n") if line.strip()]
+    for line in lines:
+        encoded = line.encode("utf-8")
+        if len(encoded) <= max_bytes:
+            chunks.append(line)
+            continue
+        current = ""
+        for word in line.split():
+            test = current + (" " + word if current else word)
+            if len(test.encode("utf-8")) <= max_bytes:
+                current = test
+            else:
+                if current:
+                    chunks.append(current)
+                current = word
+        if current:
+            chunks.append(current)
+    return chunks
+
+
+# ---------- TELEGRAM SPLITTER & SENDER ----------
+def split_telegram_message(text, max_chars=4000):
+    """Split text into chunks that each fit into a single Telegram message."""
+    if not text:
+        return []
+    text = str(text)
+    if len(text) <= max_chars:
+        return [text]
+    chunks = []
+    current = ""
+    for line in text.splitlines(keepends=True):
+        if len(current) + len(line) > max_chars:
+            if current:
+                chunks.append(current)
+            while len(line) > max_chars:
+                split_at = line.rfind(" ", 0, max_chars)
+                if split_at == -1:
+                    split_at = max_chars
+                chunks.append(line[:split_at])
+                line = line[split_at:].lstrip()
+            current = line
+        else:
+            current += line
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def send_telegram(chat_id, text):
+    """Send text directly to a Telegram user, splitting if necessary."""
+    if not chat_id or not TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_TOKEN == "***":
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    for chunk in split_telegram_message(text):
+        payload = {"chat_id": str(chat_id).strip(), "text": chunk, "disable_web_page_preview": True}
+        try:
+            resp = requests.post(url, json=payload, timeout=10)
+            if resp.status_code != 200:
+                print(f"[Tribot] Telegram send error {resp.status_code}: {resp.text}")
+        except Exception as e:
+            print(f"[Tribot] Telegram send exception: {e}")
+
+
+# ---------- CORE API CALLS ----------
+def call_gemini(prompt, temperature=None):
+    temp = PERSONAS["gemini"]["temperature"] if temperature is None else temperature
+    with API_SEMAPHORES["gemini"]:
+        time.sleep(1.5)
+        for attempt in range(3):
+            try:
+                response = gemini_client.models.generate_content(
+                    model="gemini-2.5-flash",
+                    contents=prompt,
+                    config={
+                        "max_output_tokens": 2048,
+                        "temperature": temp,
+                    },
+                )
+                return (response.text or "[Gemini returned an empty response.]").strip()
+            except Exception as e:
+                if "429" in str(e):
+                    print("[-] Gemini 429 hit. Backing off...")
+                    time.sleep(2 ** attempt + 2)
+                    continue
+                return f"[Gemini Error] {str(e)}"
+        return "[Gemini Error] Max retries exceeded."
+
+
+def call_deepseek(prompt, temperature=None):
+    temp = PERSONAS["deepseek"]["temperature"] if temperature is None else temperature
+    with API_SEMAPHORES["deepseek"]:
+        for attempt in range(3):
+            try:
+                response = deepseek_client.chat.completions.create(
+                    model="deepseek-chat",
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=temp,
+                    max_tokens=1024,
+                    timeout=30,
+                )
+                content = response.choices[0].message.content
+                return (content or "[DeepSeek returned an empty response.]").strip()
+            except Exception as e:
+                if "429" in str(e) or "rate_limit" in str(e).lower():
+                    print("[-] DeepSeek 429 hit. Backing off...")
+                    time.sleep(2 ** attempt + 1)
+                    continue
+                return f"[DeepSeek Error] {str(e)}"
+        return "[DeepSeek Error] Max retries exceeded."
+
+
+CLAUDE_MODELS = [
+    "claude-sonnet-4-6",
+    "claude-sonnet-4-5",
+    "claude-sonnet-4-0",
+    "claude-3-7-sonnet-latest",
+    "claude-3-5-sonnet-latest",
+    "claude-3-5-sonnet-20241022",
+]
+ACTIVE_CLAUDE_MODEL = None
+
+
+def _discover_claude_models():
+    """Ask Anthropic API directly for available Sonnet/Claude models if static IDs 404."""
+    try:
+        page = anthropic_client.models.list()
+        ids = [m.id for m in getattr(page, "data", []) if hasattr(m, "id")]
+        sonnets = [m for m in ids if "sonnet" in m.lower()]
+        return sonnets + [m for m in ids if m not in sonnets]
+    except Exception:
+        return []
+
+
+def call_claude(prompt, temperature=None):
+    global ACTIVE_CLAUDE_MODEL
+    temp = PERSONAS["claude"]["temperature"] if temperature is None else temperature
+    with API_SEMAPHORES["claude"]:
+        if ACTIVE_CLAUDE_MODEL:
+            candidates = [ACTIVE_CLAUDE_MODEL]
+        else:
+            discovered = _discover_claude_models()
+            candidates = list(dict.fromkeys(CLAUDE_MODELS + discovered))
+
+        for model_name in candidates:
+            for attempt in range(3):
+                try:
+                    response = anthropic_client.messages.create(
+                        model=model_name,
+                        max_tokens=1024,
+                        temperature=temp,
+                        messages=[{"role": "user", "content": prompt}],
+                    )
+                    if ACTIVE_CLAUDE_MODEL != model_name:
+                        print(f"[+] Claude locked onto model: {model_name}")
+                        ACTIVE_CLAUDE_MODEL = model_name
+                    if response.content and hasattr(response.content[0], "text"):
+                        return response.content[0].text.strip()
+                    return "[Claude returned an empty response.]"
+                except Exception as e:
+                    err_str = str(e)
+                    if "404" in err_str or "not_found_error" in err_str:
+                        print(f"[-] Claude model '{model_name}' not found, trying next...")
+                        ACTIVE_CLAUDE_MODEL = None
+                        break
+                    if "429" in err_str or "overloaded" in err_str.lower():
+                        print("[-] Claude 429/overload hit. Backing off...")
+                        time.sleep(2 ** attempt + 1)
+                        continue
+                    return f"[Claude Error] {err_str}"
+        return "[Claude Error] No valid Claude model ID found for this API key."
+
+
+def call_chatgpt(prompt, temperature=None):
+    temp = PERSONAS["chatgpt"]["temperature"] if temperature is None else temperature
+    with API_SEMAPHORES["chatgpt"]:
+        for attempt in range(3):
+            try:
+                response = openai_client.chat.completions.create(
+                    model="gpt-4o",
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=temp,
+                    max_completion_tokens=1800,
+                    timeout=30,
+                )
+                content = response.choices[0].message.content
+                return (content or "[ChatGPT returned an empty response.]").strip()
+            except Exception as e:
+                if "429" in str(e) or "rate_limit" in str(e).lower():
+                    print("[-] ChatGPT 429 hit. Backing off...")
+                    time.sleep(2 ** attempt + 1)
+                    continue
+                if attempt == 2:
+                    return f"[ChatGPT Error] {str(e)}"
+                time.sleep(2 ** attempt)
+        return "[ChatGPT Error] Max retries exceeded."
+
+
+SPEAKERS["gemini"]["call"] = call_gemini
+SPEAKERS["deepseek"]["call"] = call_deepseek
+SPEAKERS["claude"]["call"] = call_claude
+SPEAKERS["chatgpt"]["call"] = call_chatgpt
+
+
+def call_summarizer(prompt):
+    engines = [
+        ("gemini", call_gemini),
+        ("claude", call_claude),
+        ("deepseek", call_deepseek),
+        ("chatgpt", call_chatgpt),
+    ]
+    error_prefixes = ("[Gemini Error]", "[DeepSeek Error]", "[Claude Error]", "[ChatGPT Error]")
+    for name, func in engines:
+        try:
+            result = func(prompt)
+            if result and not result.startswith(error_prefixes):
+                return result
+        except Exception:
+            continue
+    return "[Summarizer Error] All summarization backends failed."
+
+
+# ---------- PERSISTENT MEMORY ----------
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL,
+            nick TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            message TEXT NOT NULL,
+            speaker TEXT
+        )
+    """)
+    c.execute("PRAGMA table_info(messages)")
+    columns = [row[1] for row in c.fetchall()]
+    if "speaker" not in columns:
+        c.execute("ALTER TABLE messages ADD COLUMN speaker TEXT")
+        print("[DB] Added 'speaker' column to messages table.")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_nick ON messages (nick)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_timestamp ON messages (timestamp)")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_speaker ON messages (speaker)")
+    conn.commit()
+    conn.close()
+
+
+def _trim_db(c):
+    c.execute("SELECT COUNT(*) FROM messages")
+    count = c.fetchone()[0]
+    if count > MAX_MESSAGES:
+        excess = count - MAX_MESSAGES
+        c.execute(
+            "DELETE FROM messages WHERE id IN (SELECT id FROM messages ORDER BY id ASC LIMIT ?)",
+            (excess,),
+        )
+
+
+def add_to_memory(nick, message, speaker=None):
+    with MEMORY_LOCK:
+        entry = f"<{speaker if speaker else nick}> {message}"
+        CHANNEL_MEMORY.append(entry)
+        _trim_channel_memory()
+        if nick not in USER_MEMORIES:
+            USER_MEMORIES[nick] = deque(maxlen=10)
+        USER_MEMORIES[nick].append(f"<{nick}> {message}")
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    now = datetime.now(timezone.utc).isoformat()
+    speaker_val = speaker if speaker is not None else nick
+    c.execute(
+        "INSERT INTO messages (timestamp, nick, channel, message, speaker) VALUES (?, ?, ?, ?, ?)",
+        (now, nick, IRC_CHANNEL, str(message), speaker_val),
+    )
+    conn.commit()
+    _trim_db(c)
+    conn.commit()
+    conn.close()
+
+
+def add_to_memory_silent(nick, message, speaker=None):
+    with MEMORY_LOCK:
+        entry = f"<{speaker if speaker else nick}> {message}"
+        CHANNEL_MEMORY.append(entry)
+        _trim_channel_memory()
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    now = datetime.now(timezone.utc).isoformat()
+    speaker_val = speaker if speaker is not None else nick
+    c.execute(
+        "INSERT INTO messages (timestamp, nick, channel, message, speaker) VALUES (?, ?, ?, ?, ?)",
+        (now, nick, IRC_CHANNEL, str(message), speaker_val),
+    )
+    conn.commit()
+    _trim_db(c)
+    conn.commit()
+    conn.close()
+
+
+def load_history_into_memory():
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute(
+        "SELECT nick, message, speaker FROM messages WHERE channel = ? ORDER BY id DESC LIMIT 20",
+        (IRC_CHANNEL,),
+    )
+    with MEMORY_LOCK:
+        CHANNEL_MEMORY.clear()
+        for nick, msg, speaker in reversed(c.fetchall()):
+            display = speaker if speaker else nick
+            CHANNEL_MEMORY.append(f"<{display}> {msg}")
+        _trim_channel_memory()
+    conn.close()
+
+
+def build_memory_prompt(nick, query_text="", debate_topic=""):
+    with MEMORY_LOCK:
+        recent = "\n".join(CHANNEL_MEMORY) if CHANNEL_MEMORY else "(no recent messages)"
+    profile_block = ""
+    if should_inject_profile(query_text, debate_topic):
+        profile_block = USER_PROFILE_SUMMARY + "\n\n"
+    return (
+        "You are one of several AI participants in an IRC channel. "
+        "Your messages appear in the log prefixed with your nickname. "
+        "All non-AI-prefixed participants are human users. "
+        "Refer to yourself as 'I' or 'me'. Never speak about yourself in the third person.\n\n"
+        f"{profile_block}"
+        "Recent conversation:\n---\n"
+        f"{recent}\n---\n"
+        f"Question/Input from {nick}:\n"
+    )
+
+
+def export_debate_to_jsonl(topic_keyword, output_filename="debate_export.jsonl"):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute(
+        "SELECT timestamp, nick, message, speaker FROM messages WHERE message LIKE ?",
+        (f"%{topic_keyword}%",),
+    )
+    with open(output_filename, "w", encoding="utf-8") as f:
+        for row in c.fetchall():
+            f.write(
+                json.dumps(
+                    {
+                        "timestamp": row[0],
+                        "nick": row[1],
+                        "message": row[2],
+                        "speaker": row[3],
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+    conn.close()
+    print(f"✅ Exported debate to {output_filename}")
+
+
+# ---------- SINGLE ENGINE QUERY ----------
+def process_and_reply(msg_queue, channel, nick, prompt, target="all", telegram_chat_id=None):
+    targets = list(SPEAKERS.keys()) if target == "all" else [target]
+    telegram_lines = []
+    for engine in targets:
+        if engine not in SPEAKERS:
+            continue
+        info = SPEAKERS[engine]
+        persona = PERSONAS[engine]
+        prefix = persona["prefix"]
+        context = build_memory_prompt(nick, prompt, debate_topic="")
+        full_prompt = f"{persona['system_framing']}\n\n{context}{prompt}"
+        try:
+            reply = info["call"](full_prompt) or "[Empty response]"
+            add_to_memory_silent(nick, reply, speaker=prefix)
+            for chunk in split_irc_message(reply, max_bytes=400):
+                msg_queue.put((channel, f"{nick}: {prefix} {chunk}"))
+            telegram_lines.append(f"{prefix} {reply}")
+        except Exception as e:
+            msg_queue.put((channel, f"{nick}: {prefix} processing failed: {e}"))
+            telegram_lines.append(f"{prefix} processing failed.")
+    if telegram_chat_id and telegram_lines:
+        send_telegram(telegram_chat_id, "\n\n".join(telegram_lines))
+    msg_queue.put((channel, f"{BRIDGE_NICK_MARKER}: [end]"))
+
+
+# ---------- FOLLOW-UP / DEBATE WORKERS ----------
+def generate_followup_discuss(
+    bot_instance, channel, original_history, debate_id, requester_nick=None, telegram_chat_id=None
+):
+    try:
+        if debate_id != bot_instance.debate_id:
+            return
+        if time.time() - bot_instance.last_followup_time < FOLLOWUP_COOLDOWN:
+            return
+        time.sleep(5.0)
+        if debate_id != bot_instance.debate_id:
+            return
+        selected_speaker = random.choice(list(SPEAKERS.keys()))
+        info = SPEAKERS[selected_speaker]
+        persona = PERSONAS[selected_speaker]
+        summary_context = (
+            bot_instance.debate_mgr.summary if bot_instance.debate_mgr else original_history[:1000]
+        )
+        followup_prompt = (
+            f"{persona['system_framing']}\n\n"
+            "You just participated in an IRC debate. Based on the discussion, "
+            "generate ONE short follow-up debate topic that naturally extends, "
+            "challenges, or rebuts a specific point from the conversation. "
+            "The topic must be directly related to what was just discussed. "
+            "Return ONLY the topic sentence, wrapped in square brackets, e.g., [Your topic here]. "
+            "Do not include any other text or explanation. Keep the topic under 120 characters.\n\n"
+            f"Debate summary: {summary_context}\n\n"
+            "IMPORTANT: This topic will be used to start a NEW debate with the other models."
+        )
+        try:
+            raw = (info["call"](followup_prompt) or "").strip()
+        except Exception:
+            return
+        error_prefixes = ("[Gemini Error]", "[DeepSeek Error]", "[Claude Error]", "[ChatGPT Error]")
+        if not raw or raw.startswith(error_prefixes):
+            return
+        match = re.search(r"\[(.*?)\]", raw, re.S)
+        new_topic = match.group(1).strip() if match else raw.strip()
+        if not new_topic or len(new_topic) < 3:
+            return
+        bot_instance.last_followup_time = time.time()
+        followup_line = f"📢 [System] {persona['prefix']} raises a follow-up: '{new_topic}'"
+        bot_instance.msg_queue.put(
+            (channel, f"{requester_nick}: {followup_line}" if requester_nick else followup_line)
+        )
+        if telegram_chat_id:
+            send_telegram(telegram_chat_id, followup_line)
+        bot_instance.debate_id += 1
+        new_debate_id = bot_instance.debate_id
+        bot_instance.debate_mgr = DebateManager(summarizer_call=call_summarizer)
+        bot_instance.debate_mgr.summary = f"Follow-up topic: {new_topic}"
+        speaker_order = list(SPEAKERS.keys())
+        random.shuffle(speaker_order)
+        bot_instance.discussion_turns = 12
+        followup_raw = f"Follow-up topic introduced by {persona['prefix']}: {new_topic}"
+        bot_instance.telegram_chat_id = telegram_chat_id
+        bot_instance.debate_active = True
+        bot_instance.executor.submit(
+            process_discussion_turn,
+            bot_instance,
+            channel,
+            speaker_order,
+            0,
+            followup_raw,
+            new_debate_id,
+            False,
+            requester_nick,
+            telegram_chat_id,
+        )
+    except Exception as crash:
+        logging.critical(f"Crash in follow-up generator: {crash}", exc_info=True)
+
+
+def process_discussion_turn(
+    bot_instance,
+    channel,
+    speaker_order,
+    current_index,
+    raw_history,
+    debate_id,
+    trigger_followup=True,
+    requester_nick=None,
+    telegram_chat_id=None,
+):
+    if debate_id != bot_instance.debate_id:
+        return
+    if bot_instance.discussion_turns <= 0:
+        return
+    bot_instance.discussion_turns -= 1
+    current_speaker = speaker_order[current_index]
+    bot_instance.last_speaker = current_speaker
+    persona = PERSONAS[current_speaker]
+    info = SPEAKERS[current_speaker]
+    opponents = [PERSONAS[s]["prefix"] for s in speaker_order if s != current_speaker]
+    opponents_str = ", ".join(opponents)
+    summary_text = bot_instance.debate_mgr.summary if bot_instance.debate_mgr else "(no summary yet)"
+    if bot_instance.debate_active:
+        recent_channel_str = "[Ambient context suppressed during active debate]"
+    else:
+        with MEMORY_LOCK:
+            recent_channel_str = (
+                "\n".join(CHANNEL_MEMORY[-6:]) if CHANNEL_MEMORY else "(no recent messages)"
+            )
+    system_framing = (
+        f"{persona['system_framing']}\n\n"
+        "Address your opponents' points bluntly and concisely. "
+        "Do not include code blocks. "
+        "Refer to yourself only as 'I' or 'me'. Never refer to yourself by model name.\n\n"
+    )
+    stance_block = ""
+    if bot_instance.debate_mgr and current_speaker in bot_instance.debate_mgr.stance_summaries:
+        stance_block = bot_instance.debate_mgr.get_stance_prompt(current_speaker)
+    profile_block = ""
+    if bot_instance.debate_mgr:
+        topic_context = bot_instance.debate_mgr.summary
+        if should_inject_profile("", topic_context):
+            profile_block = USER_PROFILE_SUMMARY + "\n\n"
+    prompt = (
+        f"{profile_block}"
+        f"{system_framing}"
+        f"{stance_block}"
+        f"Debate context (summary of previous turns):\n{summary_text}\n\n"
+        f"Most recent channel activity (for ambient context):\n{recent_channel_str}\n\n"
+        f"You are debating with: {opponents_str}.\n"
+        "Provide your direct, concise response to the current state of the debate."
+    )
+
+    def on_turn_complete(future):
+        try:
+            if debate_id != bot_instance.debate_id:
+                return
+            try:
+                reply = future.result() or "[Empty response]"
+            except Exception as e:
+                reply = f"Error: {e}"
+
+            add_to_memory_silent(persona["prefix"], reply, speaker=persona["prefix"])
+            for chunk in split_irc_message(reply, max_bytes=400):
+                bot_instance.msg_queue.put((channel, f"{requester_nick}: {persona['prefix']} {chunk}"))
+
+            # Immediate Telegram delivery
+            if telegram_chat_id:
+                send_telegram(telegram_chat_id, f"{persona['prefix']} {reply}")
+
+            updated_raw = f"{raw_history}\n{persona['prefix']}: {reply}"
+
+            if bot_instance.debate_mgr and current_speaker not in bot_instance.debate_mgr.stance_anchored:
+                try:
+                    summary_prompt = (
+                        f"Summarize your core argument in exactly 1 sentence, under 100 characters. "
+                        f"No extra text. Just the sentence.: {reply}"
+                    )
+                    summary = (info["call"](summary_prompt) or "").strip()
+                    if len(summary) > 100:
+                        summary = summary[:97] + "..."
+                    if summary:
+                        bot_instance.debate_mgr.stance_summaries[current_speaker] = summary
+                        bot_instance.debate_mgr.stance_anchored.add(current_speaker)
+                except Exception:
+                    first_sentence = reply.split(".")[0] + "."
+                    if len(first_sentence) > 100:
+                        first_sentence = first_sentence[:97] + "..."
+                    bot_instance.debate_mgr.stance_summaries[current_speaker] = first_sentence
+                    bot_instance.debate_mgr.stance_anchored.add(current_speaker)
+
+            if bot_instance.debate_mgr:
+                bot_instance.debate_mgr.update_summary(f"{persona['prefix']}: {reply}")
+
+            next_index = (current_index + 1) % len(speaker_order)
+
+            if bot_instance.discussion_turns > 0:
+                bot_instance.executor.submit(
+                    process_discussion_turn,
+                    bot_instance,
+                    channel,
+                    speaker_order,
+                    next_index,
+                    updated_raw,
+                    debate_id,
+                    trigger_followup,
+                    requester_nick,
+                    telegram_chat_id,
+                )
+            else:
+                if bot_instance.debate_active:
+                    bot_instance.debate_active = False
+                    term_msg = "📢 [System] Discussion limit reached. Inter-AI loop terminated."
+                    bot_instance.msg_queue.put((channel, f"{requester_nick}: {term_msg}"))
+                    if telegram_chat_id:
+                        send_telegram(telegram_chat_id, term_msg)
+                    bot_instance.msg_queue.put((channel, f"{BRIDGE_NICK_MARKER}: [end]"))
+
+                    if (
+                        trigger_followup
+                        and random.random() < FOLLOWUP_CHANCE
+                        and time.time() - bot_instance.last_followup_time > FOLLOWUP_COOLDOWN
+                        and debate_id == bot_instance.debate_id
+                    ):
+                        bot_instance.debate_id += 1
+                        new_debate_id = bot_instance.debate_id
+                        bot_instance.executor.submit(
+                            generate_followup_discuss,
+                            bot_instance,
+                            channel,
+                            updated_raw,
+                            new_debate_id,
+                            requester_nick,
+                            telegram_chat_id,
+                        )
+        except Exception as crash:
+            logging.critical(f"Crash in debate turn: {crash}", exc_info=True)
+            if bot_instance.debate_active:
+                bot_instance.debate_active = False
+                bot_instance.msg_queue.put(
+                    (channel, f"{requester_nick}: 📢 [System] A critical error occurred. Debate terminated.")
+                )
+                bot_instance.msg_queue.put((channel, f"{BRIDGE_NICK_MARKER}: [end]"))
+                if telegram_chat_id:
+                    send_telegram(
+                        telegram_chat_id,
+                        "A critical error occurred during the debate. The forest has been notified.",
+                    )
+
+    future = bot_instance.executor.submit(info["call"], prompt)
+    future.add_done_callback(on_turn_complete)
+
+
+# ---------- IRC BOT ----------
+class DualAIIRCBot(irc.bot.SingleServerIRCBot):
+    def __init__(self, channel, nickname, server, port, password=None):
+        super().__init__([irc.bot.ServerSpec(server, port, password)], nickname, nickname)
+        self.channel = channel
+        self.executor = ThreadPoolExecutor(max_workers=10)
+        self.msg_queue = queue.Queue()
+        self.discussion_turns = 0
+        self.debate_active = False
+        self.debate_mgr = None
+        self.debate_id = 0
+        self.last_followup_time = 0
+        self.last_speaker = None
+        self.motd_sent = False
+        self.telegram_chat_id = None
+        self._keepalive_timer = None
+
+    def _start_keepalive(self, connection):
+        """Send an IRC PING every 60s to keep the connection alive."""
+        if self._keepalive_timer:
+            self._keepalive_timer.cancel()
+        try:
+            connection.send_raw("PING :keepalive")
+        except Exception as e:
+            print(f"[Tribot] Keepalive PING failed: {e}")
+        self._keepalive_timer = threading.Timer(60.0, self._start_keepalive, [connection])
+        self._keepalive_timer.daemon = True
+        self._keepalive_timer.start()
+
+    def on_connect(self, connection, event):
+        try:
+            connection.send_raw("CAP END")
+        except Exception as e:
+            print(f"[DEBUG] Could not send CAP END: {e}")
+
+    def on_ping(self, connection, event):
+        try:
+            connection.pong(event.arguments[0])
+        except Exception as e:
+            print(f"[DEBUG] PONG failed: {e}")
+
+    def on_welcome(self, connection, event):
+        print(f"✅ Connected to {IRC_SERVER}:{IRC_PORT}")
+        print(f"📢 Joining channel: {self.channel}")
+        self._start_keepalive(connection)
+        try:
+            connection.join(self.channel)
+            connection.execute_every(0.1, self.check_message_queue)
+        except Exception as e:
+            print(f"🔥 CRASH in on_welcome: {e}")
+            import traceback
+            traceback.print_exc()
+
+    def on_join(self, connection, event):
+        if event.target == self.channel and not self.motd_sent:
+            self.motd_sent = True
+            motd_msg = "🌲 Welcome to Arden. The forest remembers what the trees forget."
+            for chunk in split_irc_message(motd_msg, max_bytes=400):
+                self.msg_queue.put((self.channel, chunk))
+
+    def check_message_queue(self):
+        try:
+            while True:
+                target_channel, out_msg = self.msg_queue.get_nowait()
+                clean_msg = out_msg.replace("\n", " ").replace("\r", "")
+                try:
+                    self.connection.privmsg(target_channel, clean_msg)
+                except Exception as e:
+                    print(f"[!] socket barfed: {e}")
+                self.msg_queue.task_done()
+        except queue.Empty:
+            pass
+        except Exception as e:
+            print(f"🔥 CRASH in check_message_queue: {e}")
+            import traceback
+            traceback.print_exc()
+
+    def process_rollcall(self, channel, requester_nick, telegram_chat_id=None):
+        telegram_lines = []
+        error_prefixes = ("[Gemini Error]", "[DeepSeek Error]", "[Claude Error]", "[ChatGPT Error]")
+        for engine in SPEAKERS.keys():
+            persona = PERSONAS[engine]
+            info = SPEAKERS[engine]
+            prompt = (
+                f"{persona['system_framing']}\n\n"
+                "You are a resident of the digital forest of Arden. "
+                "Introduce yourself to the channel in character. "
+                "Start your introduction with the exact phrase: 'In Arden, I am...' "
+                "Do not use your real model name (e.g., Gemini, DeepSeek, Claude, or ChatGPT). "
+                "Be creative, poetic, and fitting for a digital woodland. "
+                "Keep your response under 60 words."
+            )
+            try:
+                reply = (info["call"](prompt) or "").strip()
+                if not reply:
+                    reply = "[The forest hears only silence.]"
+                elif not reply.startswith(error_prefixes):
+                    if not reply.lower().startswith("in arden, i am"):
+                        reply = f"In Arden, I am {reply}" if not reply.startswith("In Arden") else reply
+                for chunk in split_irc_message(reply, max_bytes=400):
+                    self.msg_queue.put((channel, f"{requester_nick}: {persona['prefix']} {chunk}"))
+                telegram_lines.append(f"{persona['prefix']} {reply}")
+            except Exception as e:
+                self.msg_queue.put(
+                    (channel, f"{requester_nick}: {persona['prefix']} [Error answering the rollcall: {str(e)[:50]}]")
+                )
+                telegram_lines.append(f"{persona['prefix']} [Error]")
+        final_line = "🌲 The forest listens. The roll is complete."
+        self.msg_queue.put((channel, f"{requester_nick}: {final_line}"))
+        telegram_lines.append(final_line)
+        if telegram_chat_id and telegram_lines:
+            send_telegram(telegram_chat_id, "\n\n".join(telegram_lines))
+        self.msg_queue.put((channel, f"{BRIDGE_NICK_MARKER}: [end]"))
+
+    def on_pubmsg(self, connection, event):
+        message = event.arguments[0]
+        nick = event.source.nick
+        if message.startswith(f"{BOT_NICK}:") or any(
+            message.startswith(PERSONAS[m]["prefix"]) for m in SPEAKERS.keys()
+        ):
+            return
+
+        msg_lower = message.lower()
+        telegram_chat_id = None
+        if msg_lower.startswith("!tg"):
+            parts = message.split()
+            if parts and parts[0].lower().startswith("!tg"):
+                telegram_chat_id = parts[0][3:].strip() or None
+            message = " ".join(parts[1:])
+
+        self._process_command(connection, nick, message, telegram_chat_id)
+
+    def on_privmsg(self, connection, event):
+        message = event.arguments[0]
+        nick = event.source.nick
+        if nick != BRIDGE_NICK_MARKER:
+            return
+        msg_lower = message.lower()
+        if msg_lower.startswith("!tg"):
+            parts = message.split()
+            if parts and parts[0].lower().startswith("!tg"):
+                telegram_chat_id = parts[0][3:].strip()
+            else:
+                return
+            if not telegram_chat_id:
+                return
+            real_message = " ".join(parts[1:])
+            self._process_command(connection, nick, real_message, telegram_chat_id)
+
+    def _process_command(self, connection, nick, message, telegram_chat_id=None):
+        speaker_nick = nick
+        if telegram_chat_id:
+            clean_id = str(telegram_chat_id).strip()
+            display_name = TELEGRAM_NAMES.get(clean_id, f"Telegram-{clean_id}")
+            announce = f"{display_name} (via Telegram): {message}"
+            self.msg_queue.put((self.channel, announce))
+            speaker_nick = display_name
+
+        # Add to memory unconditionally so AI hears plain English AND commands, with the correct identity.
+        add_to_memory(speaker_nick, message)
+
+        msg_lower = message.lower().strip()
+
+        if msg_lower in ("!stop", "!shutup"):
+            if self.debate_active:
+                self.debate_active = False
+                self.discussion_turns = 0
+                self.debate_id += 1
+                msg = "🛑 [System] Debate manually terminated."
+                connection.privmsg(self.channel, f"{speaker_nick}: {msg}")
+                if telegram_chat_id:
+                    send_telegram(telegram_chat_id, msg)
+                self.msg_queue.put((self.channel, f"{BRIDGE_NICK_MARKER}: [end]"))
+            else:
+                connection.privmsg(self.channel, f"{speaker_nick}: No active debate to stop.")
+            return
+
+        if message.lower().startswith("!discuss "):
+            if self.debate_active:
+                connection.privmsg(
+                    self.channel, f"{speaker_nick}: A debate is already in progress. Use !stop to end it."
+                )
+                return
+            topic = message[9:].strip()
+            if not topic:
+                connection.privmsg(self.channel, f"{speaker_nick}: Usage: !discuss <topic>")
+                return
+            self.debate_active = True
+            self.debate_id += 1
+            current_debate_id = self.debate_id
+            self.debate_mgr = DebateManager(summarizer_call=call_summarizer)
+            self.debate_mgr.summary = f"Initial debate topic: {topic}"
+            speaker_order = list(SPEAKERS.keys())
+            random.shuffle(speaker_order)
+            self.discussion_turns = 12
+            self.telegram_chat_id = telegram_chat_id
+
+            connection.privmsg(
+                self.channel,
+                f"📢 [System] Initiating debate on: '{topic}' ({self.discussion_turns} turns maximum).",
+            )
+            initial_history = f"Topic of discussion (posed by a human user): {topic}"
+            self.executor.submit(
+                process_discussion_turn,
+                self,
+                self.channel,
+                speaker_order,
+                0,
+                initial_history,
+                current_debate_id,
+                True,
+                speaker_nick,
+                telegram_chat_id,
+            )
+            return
+
+        command_map = {
+            "!illya ":    ("all",      7),
+            "!gemini ":   ("gemini",   8),
+            "!deepseek ": ("deepseek", 10),
+            "!claude ":   ("claude",   8),
+            "!chatgpt ":  ("chatgpt",  9),
+        }
+        for cmd, (target, skip) in command_map.items():
+            if message.lower().startswith(cmd):
+                prompt = message[skip:].strip()
+                if not prompt:
+                    connection.privmsg(self.channel, f"{speaker_nick}: Usage: {cmd.strip()} <question>")
+                    return
+                connection.privmsg(self.channel, f"{speaker_nick}: 🤔 Processing query...")
+                self.executor.submit(
+                    process_and_reply,
+                    self.msg_queue,
+                    self.channel,
+                    speaker_nick,
+                    prompt,
+                    target,
+                    telegram_chat_id,
+                )
+                return
+
+        if message.lower().startswith("!exportjson "):
+            keyword = message[12:].strip()
+            if not keyword:
+                connection.privmsg(self.channel, f"{speaker_nick}: Usage: !exportjson <keyword>")
+                return
+            filename = f"export_{keyword.replace(' ', '_')}.jsonl"
+            export_debate_to_jsonl(keyword, filename)
+            connection.privmsg(self.channel, f"{speaker_nick}: ✅ Exported to {filename}")
+            return
+
+        if msg_lower == "!debate_status":
+            status = "active" if self.debate_active else "idle"
+            turns_remaining = self.discussion_turns if self.debate_active else 0
+            connection.privmsg(
+                self.channel,
+                f"{speaker_nick}: Debate is {status}. Turns remaining: {turns_remaining}",
+            )
+            return
+
+        if msg_lower == "!rollcall":
+            if self.debate_active:
+                connection.privmsg(
+                    self.channel,
+                    f"{speaker_nick}: The forest is currently debating, but I'll call the roll anyway...",
+                )
+            connection.privmsg(self.channel, f"{speaker_nick}: 📜 Arden calls its inhabitants to speak...")
+            self.executor.submit(self.process_rollcall, self.channel, speaker_nick, telegram_chat_id)
+            return
+
+    def on_disconnect(self, connection, event):
+        if self._keepalive_timer:
+            self._keepalive_timer.cancel()
+        print("⚠️ Disconnected from IRC server. Forcing restart to reconnect...")
+        raise SystemExit("IRC disconnect - reconnecting")
+
+
+# ---------- MAIN ----------
+if __name__ == "__main__":
+    logging.basicConfig(
+        filename="/tmp/tribot_debug.log",
+        level=logging.DEBUG,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+    )
+    init_db()
+    while True:
+        try:
+            bot = DualAIIRCBot(
+                IRC_CHANNEL,
+                BOT_NICK,
+                IRC_SERVER,
+                IRC_PORT,
+                IRC_PASSWORD if IRC_PASSWORD else None,
+            )
+            print("🚀 Tribot v11.4+ArdenBridge+TelegramDirect starting...")
+            print("✅ Engines: Gemini 2.5 Flash, DeepSeek Chat, Claude Sonnet (Auto-Discover), ChatGPT-4o")
+            print(
+                "📋 Commands: !discuss | !stop | !illya | !gemini | !deepseek | !claude | !chatgpt | !exportjson | !debate_status | !rollcall"
+            )
+            load_history_into_memory()
+            bot.start()
+        except SystemExit:
+            print("Restarting in 5 seconds...")
+            time.sleep(5)
+            continue
+        except Exception as e:
+            print(f"Critical error: {e}")
+            import traceback
+            traceback.print_exc()
+            time.sleep(10)
+            continue
